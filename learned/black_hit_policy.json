@@ -1,0 +1,32 @@
+{
+  "policy": "black_full_arm_hit_v1",
+  "arm_port": "/dev/cu.usbmodem5A7A0187191",
+  "units": "raw_encoder_ticks",
+  "action": {
+    "shoulder_pan": -190,
+    "shoulder_lift": 18,
+    "elbow_flex": -26,
+    "wrist_flex": 25,
+    "wrist_roll_target": 740,
+    "gripper": 0
+  },
+  "execution": {
+    "interpolation_steps": 5,
+    "step_interval_seconds": 0.045,
+    "one_way_stroke": true,
+    "return_during_contact": false
+  },
+  "visual_reward": {
+    "direction": "right",
+    "episode_1_table_width_delta": 0.03,
+    "episode_2_table_width_delta": 0.14,
+    "episode_3_table_width_delta": 0.29,
+    "episode_4_table_width_delta": 0.22,
+    "best_episode": 3
+  },
+  "start_state": {
+    "fork_face": "broadside",
+    "fork_position": "left_of_die",
+    "workspace_clear": true
+  }
+}

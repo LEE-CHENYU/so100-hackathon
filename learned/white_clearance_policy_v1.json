@@ -1,0 +1,161 @@
+{
+  "policy": "white_fixed_pose_wrist_clearance_bandit_v1",
+  "arm_port": "/dev/cu.usbmodem5C4C1264891",
+  "controlled_motor": 4,
+  "context_pose_raw": [
+    2512,
+    2559,
+    2051,
+    2056,
+    2047,
+    844
+  ],
+  "known_contact_position_raw": 1937,
+  "known_clear_position_raw": 2054,
+  "trial_targets_raw": [
+    2056,
+    2076,
+    2096
+  ],
+  "trial_actual_raw": [
+    2056,
+    2075,
+    2095
+  ],
+  "trial_rewards": [
+    0.992,
+    0.916,
+    0.836
+  ],
+  "selected_target_raw": 2056,
+  "settled_position_raw": 2071,
+  "settled_load_pct": -6.9,
+  "settled_current_ma": 78.0,
+  "visual_camera": {
+    "device_name": "Innomaker-U20CAM-1080p-S1",
+    "opencv_index_at_calibration": 0,
+    "resolution": [
+      1920,
+      1080
+    ],
+    "fork_roi_xyxy": [
+      1250,
+      300,
+      1500,
+      760
+    ],
+    "fork_tip_rows": [
+      658,
+      648,
+      639
+    ],
+    "wrist_positions_raw": [
+      2071,
+      2091,
+      2110
+    ],
+    "tip_row_slope_pixels_per_tick": -0.4873,
+    "interpretation": "Increasing wrist-flex raw position raises the fork tip in this fixed pose."
+  },
+  "visual_selected_target_raw": 2071,
+  "visual_return_settled_raw": 2084,
+  "red_block_anchors": [
+    {
+      "name": "left_boundary",
+      "base_pose_raw": [
+        2260,
+        2857,
+        1666,
+        2267,
+        1560,
+        833
+      ],
+      "wrist_start_raw": 2267,
+      "wrist_high_strike_target_raw": 2101,
+      "wrist_high_strike_settled_raw": 2116,
+      "wrist_lift_direction": "decreasing raw ticks",
+      "max_observed_load_pct": 9.8,
+      "field_membership": "slightly outside permitted field",
+      "training_use": "negative boundary example only; do not use as an in-field action anchor",
+      "status": "unsupported fork visibly clear and below red block strike height, but outside field envelope"
+    },
+    {
+      "name": "outer_left_near_corner",
+      "base_pose_raw": [
+        2377,
+        2391,
+        2063,
+        2590,
+        2449,
+        833
+      ],
+      "wrist_high_strike_settled_raw": 2590,
+      "field_membership": "slightly outside permitted field",
+      "training_use": "negative boundary example only; height is a positive red-block strike example",
+      "status": "user-confirmed good height; full pose froze with zero settling"
+    },
+    {
+      "name": "overlap_side_far_corner",
+      "pose_raw": [
+        2531,
+        2933,
+        1679,
+        1993,
+        1351,
+        832
+      ],
+      "status": "valid_unsupported_visual_clear",
+      "notes": "Corner three replacement; side and overhead captures show no hands, fork suspended over field. Keep as local anchor; verify collision clearance before replay."
+    },
+    {
+      "name": "overlap_side_near_corner",
+      "pose_raw": [
+        2759,
+        2622,
+        1845,
+        2459,
+        3804,
+        830
+      ],
+      "status": "valid_unsupported_visual_clear",
+      "notes": "Corner four raised replacement; side and overhead captures show no hands and fork visibly clear of table. Final corner anchor."
+    },
+    {
+      "name": "white_neutral_low_clearance",
+      "pose_raw": [
+        2425,
+        2597,
+        1904,
+        2482,
+        3068,
+        822
+      ],
+      "status": "elevated_recovery_neutral_visual_clear",
+      "notes": "Elevated recovery-neutral goal established after the previous neutral became non-repeatable under load. Side camera confirms fork clear above table. Use for initialization, ground recovery, and shutdown."
+    }
+  ],
+  "local_action_probe": {
+    "anchor": "overlap_side_near_corner",
+    "action_joint": 1,
+    "commanded_delta_ticks": [
+      -24,
+      24
+    ],
+    "observed_position_range_raw": [
+      2741,
+      2774
+    ],
+    "height_joints_held": [
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "visual_result": "fork remained above table at both endpoints; negative endpoint had less clearance",
+    "settling_margin_ticks": 15,
+    "recommended_training_action": "bounded joint-1 delta with measured joint feedback; begin within +/-24 raw ticks around this anchor"
+  },
+  "validity": "Only valid near context_pose_raw; do not apply as a global table-height constraint.",
+  "camera_status": "Perception frames were captured, but AVFoundation numeric camera indices reordered; bind cameras by unique ID before visual closed-loop training."
+}

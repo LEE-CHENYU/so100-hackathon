@@ -13,3 +13,6 @@ __pycache__/
 
 # playwright-cli session artifacts (snapshots, console logs from browser validation)
 .playwright-cli/
+
+# Local active-training camera captures (large generated binary datasets)
+/learned/*_frames/

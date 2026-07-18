@@ -136,6 +136,18 @@ description = "Run a trained MolmoAct2 policy on the follower arm via an inferen
 cmd = "python tools/apps/check_cameras.py"
 description = "Camera health check: USB vs AVFoundation vs OpenCV layer diff, then stream every working camera into a Rerun viewer for a few seconds"
 
+[tool.pixi.tasks.arena-tracker]
+cmd = "python tools/apps/arena_tracker.py"
+description = "Camera-only table-soccer ball tracker and self-play reward state machine (no arm commands)"
+
+[tool.pixi.tasks.active-clearance-trainer]
+cmd = "python tools/apps/active_clearance_trainer.py"
+description = "Human-in-the-loop white-arm exploration (Space=ground, Tab=high, Enter=obstacle)"
+
+[tool.pixi.tasks.relative-leader-guide]
+cmd = "python tools/apps/relative_leader_guide.py"
+description = "Guide the white follower from relative deltas on the recovery leader"
+
 [tool.pixi.tasks.log-so100]
 cmd = "python tools/apps/log_so100.py"
 description = "Stream live SO-100 arm telemetry into a Rerun viewer"

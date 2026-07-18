@@ -102,7 +102,9 @@ def main(config: Config) -> None:
                 raise SystemExit(f"{output} exists from a previous export; refusing to delete it without confirmation (pass --yes to allow)")
             reply = input(f"{output} exists from a previous export -- delete it and re-export from the catalog? [y/N] ")
             if reply.strip().lower() not in ("y", "yes"):
-                raise SystemExit("aborted -- nothing was deleted (train on the existing export directly with: newt finetune --dataset ./datasets/" + repo_id + ")")
+                raise SystemExit(
+                    "aborted -- nothing was deleted (train on the existing export directly with: newt finetune --dataset ./datasets/" + repo_id + ")"
+                )
         shutil.rmtree(output)
 
     export_config = ExportConfig(

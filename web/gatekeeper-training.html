@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SO-101 Gatekeeper Training Loop</title>
+  <style>
+    :root {
+      --paper: #e8eef0;
+      --ink: #17272d;
+      --muted: #5d6b70;
+      --line: #a8b7bc;
+      --green: #32a852;
+      --orange: #e06d2f;
+      --blue: #247ba0;
+      --white-arm: #f8faf9;
+      --black-arm: #1d2528;
+      --panel: rgba(248, 251, 251, .84);
+      --shadow: 0 16px 45px rgba(23, 39, 45, .12);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background-color: var(--paper);
+      background-image:
+        linear-gradient(rgba(68, 102, 113, .09) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(68, 102, 113, .09) 1px, transparent 1px);
+      background-size: 24px 24px;
+      font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+    }
+
+    button, input { font: inherit; }
+    a { color: inherit; }
+    .page { width: min(1420px, calc(100% - 40px)); margin: 0 auto; padding: 28px 0 80px; }
+    .topline { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
+    .stamp { font: 700 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; text-transform: uppercase; }
+    .status { display: flex; align-items: center; gap: 8px; font: 650 13px ui-monospace, monospace; }
+    .status-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 5px rgba(50,168,82,.13); }
+
+    .hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(380px, .85fr); gap: 34px; align-items: end; }
+    .eyebrow { margin: 0 0 14px; color: var(--orange); font: 800 12px ui-monospace, monospace; letter-spacing: .13em; text-transform: uppercase; }
+    h1 { margin: 0; max-width: 850px; font-size: clamp(46px, 7vw, 105px); line-height: .86; letter-spacing: -.067em; font-weight: 800; }
+    h1 em { color: var(--green); font-style: normal; }
+    .lead { max-width: 720px; margin: 25px 0 0; font-size: clamp(18px, 2vw, 25px); line-height: 1.35; letter-spacing: -.015em; }
+
+    .loop-card { border: 1px solid var(--ink); background: var(--panel); backdrop-filter: blur(12px); box-shadow: var(--shadow); }
+    .loop-head { display: flex; justify-content: space-between; padding: 15px 18px; border-bottom: 1px solid var(--ink); font: 700 12px ui-monospace, monospace; text-transform: uppercase; letter-spacing: .08em; }
+    .arena { position: relative; overflow: hidden; aspect-ratio: 1.45; background: #cbd7d8; }
+    .pitch { position: absolute; inset: 9%; border: 2px solid rgba(23,39,45,.62); }
+    .goal { position: absolute; left: 7%; top: 31%; width: 7%; height: 38%; border: 3px solid var(--orange); border-right: 0; }
+    .gate { position: absolute; left: 18%; top: 31%; height: 38%; border-left: 4px solid var(--ink); }
+    .arm { position: absolute; z-index: 3; width: 25%; height: 16px; border-radius: 9px; transform-origin: left center; }
+    .arm::before { content: ""; position: absolute; left: -15px; top: -11px; width: 36px; height: 36px; border: 3px solid var(--ink); border-radius: 50%; background: inherit; }
+    .arm::after { content: "fork"; position: absolute; right: -22px; top: -7px; padding: 3px 5px; background: var(--ink); color: white; font: 700 9px ui-monospace, monospace; }
+    .arm.white { left: 16%; top: 48%; background: var(--white-arm); transform: rotate(0deg); }
+    .arm.black { right: 6%; top: 56%; background: var(--black-arm); transform: rotate(190deg); }
+    .dice { position: absolute; z-index: 4; left: 67%; top: 44%; width: 24px; height: 24px; border-radius: 5px; background: var(--green); box-shadow: inset 0 0 0 2px rgba(255,255,255,.35); }
+    .dice::after { content: "••••"; position: absolute; inset: 2px; color: white; font-size: 10px; line-height: 10px; letter-spacing: 3px; overflow: hidden; }
+    .trajectory { position: absolute; left: 28%; right: 25%; top: 49%; border-top: 2px dashed rgba(23,39,45,.5); }
+    .trajectory::before { content: "return / reset"; position: absolute; top: -21px; left: 31%; font: 700 9px ui-monospace, monospace; text-transform: uppercase; }
+    .arena.running .dice { animation: rally 2.4s cubic-bezier(.48,.04,.44,.98) infinite; }
+    .arena.running .white { animation: defend 2.4s ease-in-out infinite; }
+    .arena.running .black { animation: attack 2.4s ease-in-out infinite; }
+    @keyframes rally { 0%, 8% { left: 67%; top: 44%; } 45% { left: 27%; top: 53%; } 55% { left: 30%; top: 50%; } 92%, 100% { left: 68%; top: 58%; } }
+    @keyframes defend { 0%, 34%, 100% { top: 38%; transform: rotate(-4deg); } 48%, 62% { top: 53%; transform: rotate(8deg); } }
+    @keyframes attack { 0%, 12%, 100% { transform: rotate(190deg); } 26% { transform: rotate(202deg); } 40% { transform: rotate(190deg); } }
+
+    .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 14px; border-top: 1px solid var(--ink); }
+    .btn { min-height: 44px; border: 1px solid var(--ink); background: transparent; color: var(--ink); cursor: pointer; font-weight: 750; }
+    .btn.primary { background: var(--ink); color: white; }
+    .btn:hover { transform: translateY(-1px); box-shadow: 3px 3px 0 var(--orange); }
+    .btn:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+    .section { margin-top: 72px; }
+    .section-title { display: grid; grid-template-columns: 100px 1fr; gap: 20px; align-items: baseline; border-bottom: 2px solid var(--ink); padding-bottom: 13px; }
+    .section-title span { font: 800 12px ui-monospace, monospace; color: var(--orange); }
+    h2 { margin: 0; font-size: clamp(30px, 4vw, 54px); letter-spacing: -.045em; line-height: 1; }
+    .steps { display: grid; grid-template-columns: repeat(5, 1fr); border-left: 1px solid var(--line); }
+    .step { min-height: 260px; padding: 22px 18px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: rgba(248,251,251,.45); }
+    .step-num { font: 800 12px ui-monospace, monospace; color: var(--orange); }
+    .step h3 { margin: 43px 0 11px; font-size: 21px; line-height: 1.05; }
+    .step p { margin: 0; color: var(--muted); line-height: 1.5; font-size: 14px; }
+
+    .recipe { display: grid; grid-template-columns: .82fr 1.18fr; gap: 28px; margin-top: 22px; }
+    .rule-card, .curriculum { background: var(--panel); border: 1px solid var(--ink); padding: 24px; box-shadow: var(--shadow); }
+    .rule-card h3, .curriculum h3 { margin: 0 0 22px; font-size: 23px; }
+    .signals { margin: 0; padding: 0; list-style: none; }
+    .signals li { display: grid; grid-template-columns: 115px 1fr; gap: 16px; padding: 13px 0; border-top: 1px solid var(--line); }
+    .signals code { color: var(--blue); font-weight: 750; }
+    .signals span { color: var(--muted); line-height: 1.4; }
+    .phase { display: grid; grid-template-columns: 40px 1fr auto; gap: 13px; align-items: start; padding: 15px 0; border-top: 1px solid var(--line); }
+    .phase-index { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--ink); font: 800 11px ui-monospace, monospace; }
+    .phase strong { display: block; }
+    .phase small { display: block; margin-top: 4px; color: var(--muted); line-height: 1.35; }
+    .badge { padding: 5px 8px; background: rgba(50,168,82,.12); color: #167334; font: 800 10px ui-monospace, monospace; text-transform: uppercase; }
+
+    .safety { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
+    .safety article { padding: 20px; border-top: 4px solid var(--orange); background: rgba(248,251,251,.62); }
+    .safety h3 { margin: 0 0 8px; font-size: 18px; }
+    .safety p { margin: 0; color: var(--muted); line-height: 1.45; font-size: 14px; }
+    .command { margin-top: 28px; padding: 18px 20px; background: var(--ink); color: #ecf5f2; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; }
+    footer { margin-top: 72px; padding-top: 18px; border-top: 1px solid var(--ink); display: flex; justify-content: space-between; gap: 20px; color: var(--muted); font-size: 12px; }
+
+    @media (max-width: 950px) {
+      .hero, .recipe { grid-template-columns: 1fr; }
+      .steps { grid-template-columns: repeat(2, 1fr); }
+      .safety { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 580px) {
+      .page { width: min(100% - 24px, 1420px); padding-top: 18px; }
+      h1 { font-size: 51px; }
+      .loop-card { margin-top: 8px; }
+      .steps { grid-template-columns: 1fr; }
+      .step { min-height: auto; }
+      .step h3 { margin-top: 24px; }
+      .section-title { grid-template-columns: 1fr; gap: 5px; }
+      .signals li { grid-template-columns: 1fr; gap: 5px; }
+      footer { flex-direction: column; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <div class="topline">
+      <div class="stamp">SO-101 / Table Soccer / Plan v1</div>
+      <div class="status"><span class="status-dot"></span>Training design ready</div>
+    </div>
+
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Self-play curriculum</p>
+        <h1>Block. <em>Kick back.</em> Reset.</h1>
+        <p class="lead">A continuous two-arm loop where the black arm attacks, the white gatekeeper returns the green dice, and both policies learn from vision plus the other arm's pose.</p>
+      </div>
+      <div class="loop-card">
+        <div class="loop-head"><span>Overhead arena</span><span id="episodeLabel">Episode preview</span></div>
+        <div class="arena" id="arena" aria-label="Animated overhead diagram of two robot arms returning a green dice">
+          <div class="pitch"></div><div class="goal"></div><div class="gate"></div><div class="trajectory"></div>
+          <div class="arm white"></div><div class="arm black"></div><div class="dice"></div>
+        </div>
+        <div class="controls">
+          <button class="btn primary" id="runPreview">Run loop preview</button>
+          <button class="btn" id="resetPreview">Reset preview</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-title"><span>01 / Loop</span><h2>One rally becomes one episode</h2></div>
+      <div class="steps">
+        <article class="step"><span class="step-num">01</span><h3>Observe</h3><p>Overhead camera estimates dice position and velocity. Robot state adds both arms' six joint positions and velocities.</p></article>
+        <article class="step"><span class="step-num">02</span><h3>Attack</h3><p>Black arm sweeps the fork through a low, bounded strike zone toward the white gate.</p></article>
+        <article class="step"><span class="step-num">03</span><h3>Intercept</h3><p>White arm tracks the predicted crossing point rather than chasing the dice's current pixel.</p></article>
+        <article class="step"><span class="step-num">04</span><h3>Return</h3><p>A short forward impulse sends the dice back. Return velocity is the first useful dense reward.</p></article>
+        <article class="step"><span class="step-num">05</span><h3>Reset</h3><p>When the dice settles in the attacker zone, roles continue. If it leaves the arena, pause for a human reset.</p></article>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-title"><span>02 / Recipe</span><h2>Train the smallest useful action space</h2></div>
+      <div class="recipe">
+        <article class="rule-card">
+          <h3>Observation and action</h3>
+          <ul class="signals">
+            <li><code>vision</code><span>Two recent RGB frames or cropped arena frames, plus dice x/y/velocity from the existing green-blob tracker.</span></li>
+            <li><code>proprio</code><span>White pose, black pose, joint velocities, and fork-tip height. The opponent pose is part of state.</span></li>
+            <li><code>action</code><span>Start with base sweep, shoulder reach, and wrist yaw. Hold fork-tip height in a narrow safe band.</span></li>
+            <li><code>reward</code><span>+1 return, +2 return into attacker zone, −2 goal, −1 boundary/contact, −0.01 per step.</span></li>
+            <li><code>policy</code><span>Begin with scripted attacks + goalkeeper RL or residual policy; alternate roles only after reliable contact.</span></li>
+          </ul>
+        </article>
+        <article class="curriculum">
+          <h3>Curriculum gates</h3>
+          <div class="phase"><span class="phase-index">A</span><div><strong>Contact without motion</strong><small>Place dice at sampled points. Learn a low sweep that touches it while respecting joint and height limits.</small></div><span class="badge">100 trials</span></div>
+          <div class="phase"><span class="phase-index">B</span><div><strong>Scripted slow attacks</strong><small>Black sends repeatable straight shots. White learns crossing-point interception and return direction.</small></div><span class="badge">70% returns</span></div>
+          <div class="phase"><span class="phase-index">C</span><div><strong>Randomized attacks</strong><small>Vary launch position, angle, and speed. Randomize lighting and camera exposure in observation augmentation.</small></div><span class="badge">80% saves</span></div>
+          <div class="phase"><span class="phase-index">D</span><div><strong>Alternating self-play</strong><small>Freeze one policy while improving the other, then swap. Sample older policy snapshots to prevent cycling.</small></div><span class="badge">League play</span></div>
+          <div class="phase"><span class="phase-index">E</span><div><strong>Continuous rallies</strong><small>Reset automatically only when the dice is visible, slow, and inside a reachable launch zone.</small></div><span class="badge">Target</span></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-title"><span>03 / Guardrails</span><h2>Automatic reset, physical stop</h2></div>
+      <div class="safety">
+        <article><h3>Bound every command</h3><p>Clamp joint deltas, velocity, torque, workspace, and fork height. A learned policy proposes motion; a deterministic safety layer approves it.</p></article>
+        <article><h3>Stop on uncertainty</h3><p>Pause when the dice is lost, either arm leaves its calibrated envelope, the camera stalls, or motor load exceeds the threshold.</p></article>
+        <article><h3>Keep humans out</h3><p>Require a clear-arena signal before motion. Emergency stop remains reachable and separate from the learning process.</p></article>
+      </div>
+      <pre class="command">Current safe starting point (perception only):
+pixi run arena-tracker --camera 0
+
+Next implementation boundary:
+camera → state estimator → bounded goalkeeper controller → episode recorder → offline/remote trainer</pre>
+    </section>
+
+    <footer><span>Embodied Metal Hackathon · SO-101 self-play design</span><span>This page does not issue motor commands.</span></footer>
+  </main>
+  <script>
+    const arena = document.querySelector('#arena');
+    const label = document.querySelector('#episodeLabel');
+    document.querySelector('#runPreview').addEventListener('click', () => {
+      arena.classList.add('running');
+      label.textContent = 'Continuous preview';
+    });
+    document.querySelector('#resetPreview').addEventListener('click', () => {
+      arena.classList.remove('running');
+      label.textContent = 'Episode preview';
+    });
+  </script>
+</body>
+</html>
