@@ -52,6 +52,7 @@ STROKE_VARIANTS = np.asarray(
 class Config:
     port: str = "/dev/cu.usbmodem5C4C1264891"
     leader_port: str = "/dev/cu.usbmodem5C4C1263471"
+    gripper_hold_raw: int = 822
     policy: Path = Path("learned/white_clearance_policy_v1.json")
     anchor_name: str = "white_neutral_low_clearance"
     output: Path = Path("learned/white_gripper_plane_samples_v1.jsonl")
@@ -110,6 +111,7 @@ class LeaderEscape:
         self.max_step = config.leader_max_step_ticks
         self.low = low
         self.high = high
+        self.gripper_hold_raw = config.gripper_hold_raw
         self.connected = False
         self.leader_origin = np.zeros(6)
         self.follower_origin = np.zeros(6)
@@ -123,6 +125,7 @@ class LeaderEscape:
             self.last_trace = []
             self.leader_origin = np.asarray(self.leader.read_positions(attempts=2), dtype=float)
             self.follower_origin = np.asarray(self.follower.read_positions(attempts=2), dtype=float)
+            self.follower_origin[5] = self.gripper_hold_raw
             self.follower_goal = self.follower_origin.copy()
             print("LEADER CONNECTED: automatic recovery paused; joints 1-5 enabled, gripper locked")
         else:
@@ -132,7 +135,7 @@ class LeaderEscape:
         leader_now = np.asarray(self.leader.read_positions(attempts=2), dtype=float)
         delta = np.clip(leader_now - self.leader_origin, -self.max_delta, self.max_delta)
         target = np.clip(self.follower_origin + delta, self.low, self.high)
-        target[5] = self.follower_origin[5]
+        target[5] = self.gripper_hold_raw
         self.follower_goal += np.clip(target - self.follower_goal, -self.max_step, self.max_step)
         self.follower.sync_write_goal(np.rint(self.follower_goal).astype(int).tolist())
         follower_now = self.follower.read_positions(attempts=2)
@@ -682,6 +685,7 @@ def main(config: Config) -> None:
     if config.max_step_ticks < 1 or config.control_hz <= 0:
         raise ValueError("max-step-ticks and control-hz must be positive")
     anchor = load_anchor(config.policy, config.anchor_name)
+    anchor[5] = config.gripper_hold_raw
     plane_low: np.ndarray | None = None
     plane_high: np.ndarray | None = None
     if config.supervised_trajectory_dir.exists():
@@ -890,6 +894,7 @@ def main(config: Config) -> None:
                         config.max_segment_ticks,
                         neutral_envelope,
                     )
+                target[5] = config.gripper_hold_raw
                 if pending_gemini_guidance is not None:
                     direction = pending_gemini_guidance.get("direction")
                     local_friction = pending_gemini_guidance.get("local_friction")
@@ -1106,7 +1111,7 @@ def main(config: Config) -> None:
                             recovery = np.rint(measured + learned_correction).astype(int)
                             correction_source = "learned unsafe-to-safe gradient"
                         recovery = np.clip(recovery, action_low, action_high)
-                        recovery[5] = measured[5]
+                        recovery[5] = config.gripper_hold_raw
                         print(
                             f"{label.upper()} CORRECTION: step={correction_ticks} source={correction_source} "
                             f"target={recovery.tolist()} repeated={consecutive_penalties}"
@@ -1132,7 +1137,7 @@ def main(config: Config) -> None:
                         correction_ticks = min(config.max_segment_ticks, config.penalty_correction_ticks * consecutive_penalties)
                         recovery = measured + np.clip(trajectory_center - measured, -correction_ticks, correction_ticks)
                         recovery = np.clip(recovery, action_low, action_high)
-                        recovery[5] = measured[5]
+                        recovery[5] = config.gripper_hold_raw
                         print(f"OBSTACLE: reversing recent motion by at most {correction_ticks} ticks to {recovery.tolist()}")
                         recovery_event = move_bounded(
                             bus,

@@ -68,6 +68,7 @@ def enable_follower_transactionally(bus: FeetechBus, attempts: int = 5) -> None:
 class Config:
     leader_port: str = "/dev/cu.usbmodem5C4C1263471"
     follower_port: str = "/dev/cu.usbmodem5C4C1264891"
+    gripper_hold_raw: int = 822
     gain: tuple[float, float, float, float, float, float] = (1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
     # Joint order: shoulder pan, shoulder lift, elbow flex, wrist flex,
     # wrist roll, gripper.  Vertical escape joints need substantially more
@@ -120,6 +121,7 @@ def main(config: Config) -> None:
         low = np.asarray([follower._read_register(i, ADDR_MIN_POSITION_LIMIT, 2) for i in follower.motor_ids])
         high = np.asarray([follower._read_register(i, ADDR_MAX_POSITION_LIMIT, 2) for i in follower.motor_ids])
         follower_origin = np.clip(follower_origin, low, high)
+        follower_origin[5] = config.gripper_hold_raw
         follower_goal = follower_origin.copy()
         follower.sync_write_goal(np.rint(follower_origin).astype(int).tolist())
         enable_follower_transactionally(follower)
@@ -168,6 +170,7 @@ def main(config: Config) -> None:
                     leader_now = np.asarray(leader.read_positions(attempts=2), dtype=float)
                     delta = np.clip(leader_now - leader_origin, -max_delta, max_delta)
                     target = np.clip(follower_origin + gain * delta, low, high)
+                    target[5] = config.gripper_hold_raw
                     follower_goal += np.clip(target - follower_goal, -config.max_step_ticks, config.max_step_ticks)
                     follower.sync_write_goal(np.rint(follower_goal).astype(int).tolist())
                     if recording_stream is not None:
