@@ -159,6 +159,26 @@ class OnlineVisualClearanceModel:
         self.path.write_text(json.dumps(state, indent=2) + "\n")
 
 
+def predict_from_manifest(
+    manifest_path: Path,
+    feedback_time: float,
+    model: OnlineVisualClearanceModel,
+) -> tuple[str, float]:
+    """Predict clearance without updating the model or annotating frames."""
+    manifest = json.loads(manifest_path.read_text())
+    frame = min(manifest["frames"], key=lambda item: abs(float(item["timestamp_monotonic"]) - feedback_time))
+    detections: dict[str, TipDetection] = {}
+    for camera in ("side", "overhead"):
+        image_path = Path(frame["cameras"][camera])
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise RuntimeError(f"could not read prediction frame {image_path}")
+        detections[camera] = detect_fork_tip(image, camera)
+    probabilities = model.probabilities(model.vector(detections["side"], detections["overhead"]))
+    predicted_index = int(np.argmax(probabilities))
+    return LABELS[predicted_index], float(probabilities[predicted_index])
+
+
 def train_from_manifest(
     manifest_path: Path,
     feedback_time: float,

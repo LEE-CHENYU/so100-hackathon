@@ -20,6 +20,7 @@ platforms = ["osx-arm64", "linux-64"]
 [tool.pixi.dependencies]
 python = ">=3.11"
 numpy = "*"
+onnxruntime = "*"
 tyro = "*"
 pyserial = "*"
 py-opencv = "*"
@@ -32,6 +33,7 @@ pyobjc-framework-avfoundation = "*"
 
 [tool.pixi.pypi-dependencies]
 so100_hackathon = { path = ".", editable = true }
+modal = ">=1.5.2"
 rerun-sdk = "==0.34.1"
 feetech-servo-sdk = ">=1.0.0"
 datafusion = ">=53,<54"  # rerun-sdk 0.34 requires datafusion major 53
@@ -143,6 +145,14 @@ description = "Camera-only table-soccer ball tracker and self-play reward state 
 [tool.pixi.tasks.active-clearance-trainer]
 cmd = "python tools/apps/active_clearance_trainer.py"
 description = "Human-in-the-loop white-arm exploration (Space=ground, Tab=high, Enter=obstacle)"
+
+[tool.pixi.tasks.train-visual-modal]
+cmd = "modal run tools/apps/train_visual_modal.py"
+description = "Upload paired clearance frames and train the project-owned visual safety model on Modal"
+
+[tool.pixi.tasks.watch-visual-modal]
+cmd = "modal run tools/apps/train_visual_modal.py --watch --epochs 2 --batch-size 12 --min-new-labels 12"
+description = "Continuously sync new clearance labels and incrementally update the Modal visual model"
 
 [tool.pixi.tasks.relative-leader-guide]
 cmd = "python tools/apps/relative_leader_guide.py"

@@ -16,3 +16,5 @@ __pycache__/
 
 # Local active-training camera captures (large generated binary datasets)
 /learned/*_frames/
+/learned/supervised_relative_trajectories/frames/
+/learned/modal_visual_sync_state.json

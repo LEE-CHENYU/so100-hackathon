@@ -20,9 +20,12 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from so100_hackathon.action_plane import fit_action_plane
 from so100_hackathon.cameras import _cameras_in_opencv_order
 from so100_hackathon.feetech import ADDR_MAX_POSITION_LIMIT, ADDR_MIN_POSITION_LIMIT, FeetechBus
-from so100_hackathon.visual_clearance import OnlineVisualClearanceModel, train_from_manifest
+from so100_hackathon.gemini_advisor import GeminiAdvisorWorker, GeminiDirectionalAdvisor
+from so100_hackathon.visual_clearance import OnlineVisualClearanceModel, predict_from_manifest, train_from_manifest
+from so100_hackathon.visual_reward import TemporalVisualReward
 
 Label = Literal["safe", "ground", "high", "obstacle"]
 
@@ -51,8 +54,15 @@ class Config:
     leader_port: str = "/dev/cu.usbmodem5C4C1263471"
     policy: Path = Path("learned/white_clearance_policy_v1.json")
     anchor_name: str = "white_neutral_low_clearance"
-    output: Path = Path("learned/white_active_clearance_samples_v3.jsonl")
-    visual_model: Path = Path("learned/white_visual_clearance_model_v1.json")
+    output: Path = Path("learned/white_gripper_plane_samples_v1.jsonl")
+    prior_penalty_samples: tuple[Path, ...] = (Path("learned/white_active_clearance_samples_v3.jsonl"),)
+    visual_model: Path = Path("learned/white_gripper_visual_clearance_v1.json")
+    temporal_visual_reward_model: Path = Path("learned/visual_clearance_sequence_v3.onnx")
+    supervised_trajectory_dir: Path = Path("learned/supervised_relative_trajectories")
+    action_plane_directions: int = 16
+    boundary_explore_every: int = 3
+    boundary_margin: float = 0.92
+    boundary_arrival_ticks: int = 45
     execute: bool = False
     seed: int = 7
     max_trials: int = 0
@@ -67,8 +77,8 @@ class Config:
     max_segment_ticks: int = 60
     neutral_envelope_ticks: tuple[int, int, int, int, int, int] = (350, 250, 180, 120, 0, 0)
     neutral_refresh_trials: int = 12
-    ground_escape_delta_ticks: tuple[int, int, int, int, int, int] = (0, -120, 100, 0, 0, 0)
     ground_escape_step_ticks: int = 5
+    penalty_correction_ticks: int = 24
     kernel_bandwidth: float = 0.22
     reject_risk: float = 0.58
     candidate_variants: int = 24
@@ -77,10 +87,17 @@ class Config:
     neutral_tolerance_ticks: int = 55
     neutral_attempts: int = 8
     neutral_correction_ticks: int = 24
-    leader_max_delta_ticks: tuple[int, int, int, int, int, int] = (240, 800, 800, 320, 320, 0)
+    leader_max_delta_ticks: tuple[int, int, int, int, int, int] = (4095, 4095, 4095, 4095, 4095, 0)
     leader_max_step_ticks: int = 8
     trapped_after_penalties: int = 2
     reverse_variation_fraction: float = 0.22
+    gemini_advisor: bool = False
+    gemini_model: str = "gemini-2.5-flash-lite"
+    gemini_env_file: Path = Path("/Users/chenyusu/causal_orchid/.env")
+    gemini_input_usd_per_million: float | None = None
+    gemini_output_usd_per_million: float | None = None
+    automatic_ground_confidence: float = 0.50
+    temporal_unsafe_threshold: float = 0.75
 
 
 class LeaderEscape:
@@ -97,11 +114,13 @@ class LeaderEscape:
         self.leader_origin = np.zeros(6)
         self.follower_origin = np.zeros(6)
         self.follower_goal = np.zeros(6)
+        self.last_trace: list[dict[str, object]] = []
         self.leader.set_torque(False)
 
     def toggle(self) -> None:
         self.connected = not self.connected
         if self.connected:
+            self.last_trace = []
             self.leader_origin = np.asarray(self.leader.read_positions(attempts=2), dtype=float)
             self.follower_origin = np.asarray(self.follower.read_positions(attempts=2), dtype=float)
             self.follower_goal = self.follower_origin.copy()
@@ -116,6 +135,15 @@ class LeaderEscape:
         target[5] = self.follower_origin[5]
         self.follower_goal += np.clip(target - self.follower_goal, -self.max_step, self.max_step)
         self.follower.sync_write_goal(np.rint(self.follower_goal).astype(int).tolist())
+        follower_now = self.follower.read_positions(attempts=2)
+        self.last_trace.append(
+            {
+                "timestamp": time.time(),
+                "leader_raw": leader_now.astype(int).tolist(),
+                "follower_raw": follower_now,
+                "goal_raw": np.rint(self.follower_goal).astype(int).tolist(),
+            }
+        )
 
 
 @dataclass
@@ -137,6 +165,8 @@ class Sample:
     fork_tip: object
     trajectory_center_raw: list[int]
     recovery_raw: list[int]
+    temporal_unsafe_probability: float
+    visual_reward: float
 
 
 class CameraRecorder:
@@ -332,6 +362,27 @@ class PenaltyModel:
         if label in self.points:
             self.points[label].append(self.normalized(pose))
 
+    def learned_correction(self, pose: np.ndarray, label: Literal["ground", "high"], step_ticks: int) -> np.ndarray | None:
+        """Average nearby unsafe-to-safe transitions into one bounded local correction."""
+        reference_label = "ground" if label == "high" and self.points["ground"] else label
+        direction_sign = -1.0 if label == "high" and reference_label == "ground" else 1.0
+        if not self.points[reference_label] or not self.points["safe"]:
+            return None
+        point = self.normalized(pose)
+        unsafe_neighbors = sorted(self.points[reference_label], key=lambda known: float(np.sum((point - known) ** 2)))[:12]
+        corrections: list[np.ndarray] = []
+        weights: list[float] = []
+        for unsafe in unsafe_neighbors:
+            safe = min(self.points["safe"], key=lambda known: float(np.sum((unsafe - known) ** 2)))
+            corrections.append((safe - unsafe) * self.span)
+            weights.append(float(np.exp(-np.sum((point - unsafe) ** 2) / max(2 * self.bandwidth**2, 1e-6))))
+        correction = np.average(np.stack(corrections), axis=0, weights=np.asarray(weights) + 1e-6)
+        correction[5] = 0
+        peak = float(np.max(np.abs(correction[:5])))
+        if peak < 1:
+            return None
+        return direction_sign * correction / peak * step_ticks
+
 
 def load_anchor(path: Path, name: str) -> np.ndarray:
     policy = json.loads(path.read_text())
@@ -525,6 +576,37 @@ def propose(
     return target, risks["ground"], risks["high"], risks["obstacle"], variant_index, novelty
 
 
+def action_plane_boundary_targets(
+    anchor: np.ndarray, strokes: np.ndarray, low: np.ndarray, high: np.ndarray, margin: float
+) -> list[np.ndarray]:
+    """Project each supervised plane direction to a reachable bounded endpoint."""
+    targets: list[np.ndarray] = []
+    for stroke in strokes:
+        positive_limits = []
+        for joint in range(5):
+            if stroke[joint] > 0:
+                positive_limits.append((high[joint] - anchor[joint]) / stroke[joint])
+            elif stroke[joint] < 0:
+                positive_limits.append((low[joint] - anchor[joint]) / stroke[joint])
+        distance = max(0.0, min(positive_limits, default=0.0)) * margin
+        target = np.rint(anchor + stroke * distance).astype(int)
+        target = np.clip(target, low, high)
+        target[5] = anchor[5]
+        targets.append(target)
+    return targets
+
+
+def boundary_step(
+    center: np.ndarray, destination: np.ndarray, model: PenaltyModel, max_segment_ticks: int, direction_index: int
+) -> tuple[np.ndarray, float, float, float, int, float]:
+    delta = destination - center
+    peak = max(float(np.max(np.abs(delta[:5]))), 1.0)
+    target = np.rint(center + delta / peak * min(peak, max_segment_ticks)).astype(int)
+    target[5] = center[5]
+    risks, _ = model.combined_gradient(target)
+    return target, risks["ground"], risks["high"], risks["obstacle"], 1000 + direction_index, model.novelty(target)
+
+
 def propose_reverse_escape(
     rng: random.Random,
     center: np.ndarray,
@@ -600,11 +682,16 @@ def main(config: Config) -> None:
     if config.max_step_ticks < 1 or config.control_hz <= 0:
         raise ValueError("max-step-ticks and control-hz must be positive")
     anchor = load_anchor(config.policy, config.anchor_name)
-    strokes = STROKE_VARIANTS.copy()
-    strokes[0] = np.asarray(config.stroke_delta_ticks, dtype=int)
+    plane_low: np.ndarray | None = None
+    plane_high: np.ndarray | None = None
+    if config.supervised_trajectory_dir.exists():
+        strokes, plane_low, plane_high, plane_explained = fit_action_plane(config.supervised_trajectory_dir, config.action_plane_directions)
+        print(f"supervised 2-D action plane: {100 * plane_explained.sum():.1f}% variance, {len(strokes)} directions")
+    else:
+        strokes = STROKE_VARIANTS.copy()
+        strokes[0] = np.asarray(config.stroke_delta_ticks, dtype=int)
     span = np.max(np.abs(strokes), axis=0)
     neutral_envelope = np.asarray(config.neutral_envelope_ticks, dtype=int)
-    ground_escape_delta = np.asarray(config.ground_escape_delta_ticks, dtype=int)
     print(f"neutral anchor: {anchor.tolist()}")
     print("keys: SPACE=ground  TAB=too high  ENTER=obstacle  Q/ESC=stop")
     if not config.execute:
@@ -619,14 +706,39 @@ def main(config: Config) -> None:
     scale = config.initial_scale
     model = PenaltyModel(anchor, span, config.kernel_bandwidth)
     visual_model = OnlineVisualClearanceModel(config.visual_model)
+    temporal_reward_model = TemporalVisualReward(config.temporal_visual_reward_model)
+    advisor = GeminiDirectionalAdvisor(
+        config.gemini_env_file,
+        config.gemini_model,
+        input_usd_per_million=config.gemini_input_usd_per_million,
+        output_usd_per_million=config.gemini_output_usd_per_million,
+    )
+    advisor_worker = GeminiAdvisorWorker(advisor) if config.gemini_advisor and advisor.available else None
     loaded = load_samples(config.output, model)
+    prior_loaded = sum(load_samples(path, model) for path in config.prior_penalty_samples if path != config.output)
     trial = loaded
     session_trials = 0
     if loaded:
         print(f"loaded {loaded} prior labels from {config.output}")
+    if prior_loaded:
+        print(f"loaded {prior_loaded} historical penalty labels for recovery gradients")
+    print(f"Gemini advisor: {'ENABLED ' + config.gemini_model if advisor_worker is not None else 'DISABLED (no API key or flag off)'}")
+    print(
+        f"Modal temporal reward: {'ENABLED ' + str(config.temporal_visual_reward_model) if temporal_reward_model.available else 'DISABLED (ONNX artifact not downloaded)'}"
+    )
     low = np.asarray([bus._read_register(i, ADDR_MIN_POSITION_LIMIT, 2) for i in bus.motor_ids])
     high = np.asarray([bus._read_register(i, ADDR_MAX_POSITION_LIMIT, 2) for i in bus.motor_ids])
     anchor = np.clip(anchor, low, high)
+    action_low = low.copy()
+    action_high = high.copy()
+    if plane_low is not None and plane_high is not None:
+        action_low = np.minimum(anchor, np.maximum(low, np.rint(plane_low).astype(int)))
+        action_high = np.maximum(anchor, np.minimum(high, np.rint(plane_high).astype(int)))
+        neutral_envelope = np.maximum(neutral_envelope, np.maximum(anchor - action_low, action_high - anchor))
+        neutral_envelope[5] = 0
+        print(f"action-plane bounds: low={action_low.tolist()} high={action_high.tolist()}")
+    boundary_targets = action_plane_boundary_targets(anchor, strokes, action_low, action_high, config.boundary_margin)
+    print(f"boundary coverage: {len(boundary_targets)} supervised-plane endpoints at {100 * config.boundary_margin:.0f}% reach")
     leader = FeetechBus(config.leader_port)
     leader_escape = LeaderEscape(leader, bus, config, low, high)
     active_trial: tuple[int, float] | None = None
@@ -685,11 +797,55 @@ def main(config: Config) -> None:
             consecutive_penalties = 0
             trapped = False
             reverse_direction = np.zeros(6, dtype=int)
+            pending_gemini_guidance: dict[str, object] | None = None
+            friction_veto_streak = 0
+            latest_temporal_unsafe_probability = 0.0
+            clearance_override_requested = False
+            advisor_ignore_before_trial = 0
+            boundary_index = loaded % len(boundary_targets)
+            active_boundary_target: np.ndarray | None = None
+            neutral_refresh_pending = False
 
             if key_label(keyboard.read()) == "quit":
                 return
 
             while config.max_trials == 0 or session_trials < config.max_trials:
+                if advisor_worker is not None and (advisor_result := advisor_worker.poll()) is not None:
+                    advised_trial, advice, advisor_error = advisor_result
+                    if advice is not None:
+                        if advised_trial < advisor_ignore_before_trial:
+                            print(
+                                f"GEMINI trial {advised_trial}: stale after supervised intervention; "
+                                f"ignored (freshness barrier={advisor_ignore_before_trial})"
+                            )
+                            continue
+                        pending_gemini_guidance = advice
+                        print(
+                            f"GEMINI trial {advised_trial}: {advice.get('direction')} "
+                            f"joints={advice.get('joint_delta_signs')} local_friction={advice.get('local_friction')} "
+                            f"gemini_friction={advice.get('friction_risk')} "
+                            f"visual={advice.get('visual_risk')} — {advice.get('reason')}"
+                        )
+                        usage = advice.get("gemini_usage")
+                        if isinstance(usage, dict):
+                            print(
+                                f"GEMINI COST: request tokens={usage.get('input_tokens')} in + "
+                                f"{usage.get('output_tokens')} out, request=${float(usage.get('request_cost_usd_paid_tier_estimate', 0)):.6f}, "
+                                f"session total=${float(usage.get('session_cost_usd_paid_tier_estimate', 0)):.6f} "
+                                "(paid-tier estimate; free-tier billing may be $0)"
+                            )
+                        append_event(
+                            event_log,
+                            {
+                                "event": "gemini_directional_advice",
+                                "timestamp": time.time(),
+                                "trial": advised_trial,
+                                "model": config.gemini_model,
+                                "advice": advice,
+                            },
+                        )
+                    else:
+                        print(f"Gemini advisor warning for trial {advised_trial}: {advisor_error}")
                 trial += 1
                 session_trials += 1
                 trial_started = time.monotonic() - 0.2
@@ -701,12 +857,21 @@ def main(config: Config) -> None:
                         reverse_direction,
                         anchor,
                         neutral_envelope,
-                        low,
-                        high,
+                        action_low,
+                        action_high,
                         model,
                         config.candidate_variants,
                         config.max_segment_ticks,
                         config.reverse_variation_fraction,
+                    )
+                elif active_boundary_target is not None or (
+                    config.boundary_explore_every > 0 and session_trials % config.boundary_explore_every == 0
+                ):
+                    if active_boundary_target is None:
+                        active_boundary_target = boundary_targets[boundary_index].copy()
+                        print(f"BOUNDARY OBJECTIVE {boundary_index + 1}/{len(boundary_targets)}: {active_boundary_target.tolist()}")
+                    target, ground_risk, high_risk, obstacle_risk, direction_variant, novelty = boundary_step(
+                        current_center, active_boundary_target, model, config.max_segment_ticks, boundary_index
                     )
                 else:
                     target, ground_risk, high_risk, obstacle_risk, direction_variant, novelty = propose(
@@ -714,8 +879,8 @@ def main(config: Config) -> None:
                         current_center,
                         anchor,
                         strokes,
-                        low,
-                        high,
+                        action_low,
+                        action_high,
                         scale,
                         model,
                         config.reject_risk,
@@ -725,6 +890,33 @@ def main(config: Config) -> None:
                         config.max_segment_ticks,
                         neutral_envelope,
                     )
+                if pending_gemini_guidance is not None:
+                    direction = pending_gemini_guidance.get("direction")
+                    local_friction = pending_gemini_guidance.get("local_friction")
+                    friction_risk = float(local_friction.get("risk", 0)) if isinstance(local_friction, dict) else 0.0
+                    visual_risk_value = pending_gemini_guidance.get("visual_risk", 0)
+                    visual_risk = float(visual_risk_value) if isinstance(visual_risk_value, (int, float)) else 0.0
+                    friction_veto_streak = friction_veto_streak + 1 if friction_risk >= 0.55 else 0
+                    confirmed_contact = (
+                        visual_risk >= 0.65
+                        or latest_temporal_unsafe_probability >= config.temporal_unsafe_threshold
+                        or (friction_risk >= 0.70 and friction_veto_streak >= 2)
+                    )
+                    if direction == "up" and confirmed_contact:
+                        target = last_safe.copy()
+                        clearance_override_requested = True
+                        print(
+                            "GEMINI CLEARANCE HOLD: Cartesian lift mapping is not trusted at this posture; "
+                            f"holding {target.tolist()} — press B and demonstrate a visible lift"
+                        )
+                    elif confirmed_contact:
+                        target = last_safe.copy()
+                        print(
+                            f"FUSED CONTACT VETO: friction={friction_risk:.2f} streak={friction_veto_streak} "
+                            f"gemini_visual={visual_risk:.2f} modal_visual={latest_temporal_unsafe_probability:.2f}; "
+                            f"holding last safe waypoint {target.tolist()}"
+                        )
+                    pending_gemini_guidance = None
                 print(
                     f"trial {trial} variant={direction_variant} scale={scale:.3f} "
                     f"novelty={novelty:.3f} risk(g={ground_risk:.2f},h={high_risk:.2f},o={obstacle_risk:.2f}) "
@@ -771,11 +963,88 @@ def main(config: Config) -> None:
                     active_trial = None
                     if event == "leader_override":
                         current_center = measured.copy()
+                        if (trapped or clearance_override_requested) and leader_escape.last_trace:
+                            visual = train_from_manifest(manifest, feedback_time, "safe", visual_model)
+                            prediction = visual["prediction_before_update"]
+                            confidence = visual["confidence_before_update"]
+                            if not isinstance(prediction, str) or not isinstance(confidence, (int, float)):
+                                raise RuntimeError("visual model returned an invalid prediction")
+                            sampled_trace = leader_escape.last_trace[::6]
+                            for point in sampled_trace:
+                                follower_raw = point["follower_raw"]
+                                goal_raw = point["goal_raw"]
+                                if not isinstance(follower_raw, list) or not isinstance(goal_raw, list):
+                                    raise RuntimeError("leader escape trace contains invalid joint positions")
+                                safe_pose = np.asarray(follower_raw, dtype=int)
+                                model.add(safe_pose, "safe")
+                                append_sample(
+                                    config.output,
+                                    Sample(
+                                        time.time(),
+                                        trial,
+                                        "safe",
+                                        [int(value) for value in goal_raw],
+                                        safe_pose.tolist(),
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        -1000,
+                                        model.novelty(safe_pose),
+                                        scale,
+                                        str(manifest),
+                                        prediction,
+                                        float(confidence),
+                                        visual["fork_tip"],
+                                        trajectory_center.tolist(),
+                                        measured.tolist(),
+                                        0.0,
+                                        1.0,
+                                    ),
+                                )
+                            append_event(
+                                event_log,
+                                {
+                                    "event": "trap_escape_demonstration",
+                                    "timestamp": time.time(),
+                                    "trial": trial,
+                                    "points_60hz": leader_escape.last_trace,
+                                    "learned_safe_points_10hz": len(sampled_trace),
+                                    "visual_manifest": str(manifest),
+                                },
+                            )
+                            last_safe = measured.copy()
+                            consecutive_penalties = 0
+                            trapped = False
+                            clearance_override_requested = False
+                            advisor_ignore_before_trial = trial + 1
+                            print(
+                                f"SUPERVISED CLEARANCE LEARNED: saved {len(leader_escape.last_trace)} control points, trained {len(sampled_trace)} safe poses"
+                            )
                         print(f"LEADER OVERRIDE COMPLETE: discarded prior target; new center={measured.tolist()}")
                         continue
                     break
                 label: Label = "safe" if event is None else event  # type: ignore[assignment]
                 manifest = cameras.save_window(trial, trial_started, time.monotonic(), feedback_time)
+                if temporal_reward_model.available:
+                    latest_temporal_unsafe_probability = temporal_reward_model.unsafe_probability(
+                        manifest, measured.astype(int).tolist(), target.astype(int).tolist()
+                    )
+                else:
+                    latest_temporal_unsafe_probability = 0.0
+                visual_reward = (
+                    -1.0
+                    if label != "safe"
+                    else float(np.clip((config.temporal_unsafe_threshold - latest_temporal_unsafe_probability) / config.temporal_unsafe_threshold, -1, 1))
+                )
+                preview_prediction, preview_confidence = predict_from_manifest(manifest, feedback_time, visual_model)
+                if label == "safe" and preview_prediction == "ground" and preview_confidence >= config.automatic_ground_confidence:
+                    label = "ground"
+                    visual_reward = -1.0
+                    print(f"AUTO GROUND INTERLOCK: local vision predicted ground at {100 * preview_confidence:.1f}%; safe waypoint rejected")
+                print(
+                    f"TEMPORAL REWARD: unsafe={latest_temporal_unsafe_probability:.3f} reward={visual_reward:+.3f} "
+                    f"source={'modal-onnx' if temporal_reward_model.available else 'unavailable'}"
+                )
                 append_event(
                     event_log,
                     {
@@ -785,8 +1054,20 @@ def main(config: Config) -> None:
                         "label": label,
                         "measured_raw": measured.tolist(),
                         "visual_manifest": str(manifest),
+                        "temporal_unsafe_probability": latest_temporal_unsafe_probability,
+                        "visual_reward": visual_reward,
                     },
                 )
+                if advisor_worker is not None:
+                    submitted = advisor_worker.submit(
+                        trial,
+                        manifest,
+                        bus.read_telemetry(),
+                        target.astype(int).tolist(),
+                        label,
+                    )
+                    if not submitted:
+                        print("Gemini advisor busy; skipped this trial to avoid a request backlog")
                 model.add(measured, label)
                 if label == "safe":
                     if trapped:
@@ -799,6 +1080,10 @@ def main(config: Config) -> None:
                     recovery = measured.copy()
                     recovery_event = None
                     print(f"trajectory extended from safe waypoint {current_center.tolist()}")
+                    if active_boundary_target is not None and int(np.max(np.abs(current_center - active_boundary_target))) <= config.boundary_arrival_ticks:
+                        print(f"BOUNDARY REACHED {boundary_index + 1}/{len(boundary_targets)} at {current_center.tolist()}")
+                        boundary_index = (boundary_index + 1) % len(boundary_targets)
+                        active_boundary_target = None
                 else:
                     consecutive_penalties += 1
                     reverse_direction = trajectory_center - measured
@@ -807,12 +1092,28 @@ def main(config: Config) -> None:
                         trapped = True
                         print(f"TRAPPED DETECTED after {consecutive_penalties} consecutive penalties; reverse direction={reverse_direction.tolist()}")
                     scale = max(config.minimum_scale, scale * 0.72)
-                    if label == "ground":
-                        escape = np.clip(measured + ground_escape_delta, low, high)
-                        print(f"GROUND: lifting clear first via {escape.tolist()}")
+                    if active_boundary_target is not None:
+                        print(f"BOUNDARY ABANDONED after {label}; advancing to the next endpoint")
+                        boundary_index = (boundary_index + 1) % len(boundary_targets)
+                        active_boundary_target = None
+                    if label in {"ground", "high"}:
+                        correction_ticks = min(config.max_segment_ticks, config.penalty_correction_ticks * consecutive_penalties)
+                        learned_correction = model.learned_correction(measured, label, correction_ticks)
+                        if learned_correction is None:
+                            recovery = measured + np.clip(last_safe - measured, -correction_ticks, correction_ticks)
+                            correction_source = "bounded-last-safe fallback"
+                        else:
+                            recovery = np.rint(measured + learned_correction).astype(int)
+                            correction_source = "learned unsafe-to-safe gradient"
+                        recovery = np.clip(recovery, action_low, action_high)
+                        recovery[5] = measured[5]
+                        print(
+                            f"{label.upper()} CORRECTION: step={correction_ticks} source={correction_source} "
+                            f"target={recovery.tolist()} repeated={consecutive_penalties}"
+                        )
                         recovery_event = move_bounded(
                             bus,
-                            escape,
+                            recovery,
                             keyboard,
                             config.ground_escape_step_ticks,
                             config.control_hz,
@@ -822,32 +1123,17 @@ def main(config: Config) -> None:
                         if recovery_event == "leader_override":
                             recovery = np.asarray(bus.read_positions(attempts=2), dtype=int)
                             current_center = recovery.copy()
-                            print(f"LEADER OVERRIDE COMPLETE: automatic ground recovery canceled at {recovery.tolist()}")
+                            print(f"LEADER OVERRIDE COMPLETE: automatic {label} correction canceled at {recovery.tolist()}")
                         elif recovery_event != "quit":
-                            recovery, recovered = settle_neutral(
-                                bus,
-                                anchor,
-                                low,
-                                high,
-                                config.max_step_ticks,
-                                config.control_hz,
-                                config.neutral_tolerance_ticks,
-                                config.neutral_attempts,
-                                config.neutral_correction_ticks,
-                                keyboard,
-                                leader_escape,
-                            )
-                            if not recovered:
-                                raise RuntimeError(f"ground escape reached lift pose but neutral recovery failed at {recovery.tolist()}")
-                            last_safe = recovery.copy()
                             current_center = recovery.copy()
                             scale = config.minimum_scale
-                            print(f"ground recovery verified at neutral {recovery.tolist()}")
-                        else:
-                            recovery = escape.copy()
+                            print(f"{label} local correction completed at {recovery.tolist()}; awaiting next safety label")
                     else:
-                        recovery = last_safe.copy()
-                        print(f"PENALTY {label}: retreating one segment to {recovery.tolist()}")
+                        correction_ticks = min(config.max_segment_ticks, config.penalty_correction_ticks * consecutive_penalties)
+                        recovery = measured + np.clip(trajectory_center - measured, -correction_ticks, correction_ticks)
+                        recovery = np.clip(recovery, action_low, action_high)
+                        recovery[5] = measured[5]
+                        print(f"OBSTACLE: reversing recent motion by at most {correction_ticks} ticks to {recovery.tolist()}")
                         recovery_event = move_bounded(
                             bus,
                             recovery,
@@ -892,6 +1178,8 @@ def main(config: Config) -> None:
                         visual["fork_tip"],
                         trajectory_center.tolist(),
                         recovery.tolist(),
+                        latest_temporal_unsafe_probability,
+                        visual_reward,
                     ),
                 )
                 append_event(
@@ -905,6 +1193,10 @@ def main(config: Config) -> None:
                 )
                 active_trial = None
                 if config.neutral_refresh_trials > 0 and session_trials % config.neutral_refresh_trials == 0:
+                    neutral_refresh_pending = True
+                    if active_boundary_target is not None:
+                        print("periodic neutral refresh deferred until boundary objective completes or is abandoned")
+                if neutral_refresh_pending and active_boundary_target is None:
                     refreshed_pose, refreshed = settle_neutral(
                         bus,
                         anchor,
@@ -923,6 +1215,7 @@ def main(config: Config) -> None:
                     current_center = refreshed_pose.copy()
                     last_safe = refreshed_pose.copy()
                     scale = config.initial_scale
+                    neutral_refresh_pending = False
                     print(f"periodic neutral refresh verified at {refreshed_pose.tolist()}")
     except KeyboardInterrupt:
         checkpoint_interruption("keyboard_interrupt")
